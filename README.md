@@ -35,6 +35,11 @@ uv run merge.py
 uv run split.py
 uv run vocab.py
 uv run predict.py data/processed/test.fasta -o outputs/test_predictions.csv
+uv run prepare_cafa.py outputs/test_predictions.csv --split test -o outputs/cafa_inputs
+uv run cafaeval data/go-basic-2026-11-13.obo outputs/cafa_inputs/predictions_bp outputs/cafa_inputs/ground_truth/gt_bp.tsv -ia outputs/cafa_inputs/ia.tsv -no_orphans -out_dir outputs/cafa_raw/bp
+uv run cafaeval data/go-basic-2026-11-13.obo outputs/cafa_inputs/predictions_mf outputs/cafa_inputs/ground_truth/gt_mf.tsv -ia outputs/cafa_inputs/ia.tsv -no_orphans -out_dir outputs/cafa_raw/mf
+uv run cafaeval data/go-basic-2026-11-13.obo outputs/cafa_inputs/predictions_cc outputs/cafa_inputs/ground_truth/gt_cc.tsv -ia outputs/cafa_inputs/ia.tsv -no_orphans -out_dir outputs/cafa_raw/cc
+uv run extract_cafa_results.py
 uv run pytest
 ```
 
@@ -99,3 +104,51 @@ The test split is not filtered and keeps all its GO terms as ground truth.
 | `tests/test_pipeline.py` | tests of every step (`uv run pytest`) |
 
 To add an architecture, subclass `OntologyModel` in `pfp/models.py`, implement `forward(x, mask)` and add the class to `MODELS`. It is then available as `--model <name>`.
+
+## Evaluation (CAFA-evaluator)
+
+Predictions are evaluated separately for **BP**, **MF** and **CC** using [CAFA-evaluator](https://github.com/BioComputingUP/CAFA-evaluator) (`cafaeval`), which computes Precision–Recall curves, **F-max** and **S-min**.
+All evaluation dependencies (`cafaeval`, `matplotlib`) are installed by `uv sync`.
+
+### 1. Prepare inputs
+
+```bash
+uv run prepare_cafa.py outputs/test_predictions.csv --split test -o outputs/cafa_inputs
+
+# Optional: add a frequency-based baseline from train.tsv to verify the evaluation metrics
+uv run naive_baseline.py
+uv run prepare_cafa.py outputs/naive_test.csv --split test -o outputs/cafa_inputs
+```
+
+This prepares the four files required by `cafaeval`:
+- **GO ontology (`.obo`)**: decompresses `data/go-basic-2026-11-13.obo.gz` to `data/go-basic-2026-11-13.obo` if not already present.
+- **Ground truth**: exports unfiltered annotations from `data/processed/<split>.tsv` into headerless 2-column TSVs (`ProteinID\tGO_ID`) per ontology (`ground_truth/gt_{bp,mf,cc}.tsv`).
+- **Predictions**: converts the `predict.py` CSV (or `.csv.gz`) into headerless 3-column TSVs (`ProteinID\tGO_ID\tScore`) grouped into one folder per ontology (`predictions_{bp,mf,cc}/`).
+- **Information Accretion (`ia.tsv`)**: computed from `data/processed/train.tsv` and the GO graph (required for **S-min**).
+
+### 2. Run CAFA-evaluator (BP, MF, CC)
+
+```bash
+uv run cafaeval data/go-basic-2026-11-13.obo outputs/cafa_inputs/predictions_bp outputs/cafa_inputs/ground_truth/gt_bp.tsv -ia outputs/cafa_inputs/ia.tsv -no_orphans -out_dir outputs/cafa_raw/bp
+uv run cafaeval data/go-basic-2026-11-13.obo outputs/cafa_inputs/predictions_mf outputs/cafa_inputs/ground_truth/gt_mf.tsv -ia outputs/cafa_inputs/ia.tsv -no_orphans -out_dir outputs/cafa_raw/mf
+uv run cafaeval data/go-basic-2026-11-13.obo outputs/cafa_inputs/predictions_cc outputs/cafa_inputs/ground_truth/gt_cc.tsv -ia outputs/cafa_inputs/ia.tsv -no_orphans -out_dir outputs/cafa_raw/cc
+```
+
+- `-no_orphans` excludes the three GO root terms, matching `merge.py`.
+- `-ia` supplies Information Accretion weights for S-min.
+- For quick pipeline smoke tests, pass `-th_step 0.05` (default is `0.01`).
+
+### 3. Extract and save results
+
+```bash
+uv run extract_cafa_results.py -i outputs/cafa_raw -o outputs/cafa_results
+```
+
+| Script / Output | Content |
+|---|---|
+| `naive_baseline.py` | optional CAFA naive baseline scoring each GO term by its empirical frequency in `train.tsv` |
+| `prepare_cafa.py` | converts OBO, ground truth and predictions to `cafaeval` format and computes `ia.tsv` |
+| `extract_cafa_results.py` | aggregates `cafaeval` outputs into summary metrics, PR tables and plots |
+| `outputs/cafa_results/summary_metrics.tsv` | F-max and S-min (with optimal threshold `tau`, precision, recall, RU, MI) per ontology and method |
+| `outputs/cafa_results/pr_curve_{bp,mf,cc}.tsv` | Precision–Recall and semantic distance values across thresholds |
+| `outputs/cafa_results/pr_curve_{bp,mf,cc}.png` | Precision–Recall plots with F1 iso-curves and F-max markers |
